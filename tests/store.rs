@@ -236,15 +236,20 @@ fn config_rejects_unknown_key_cwd() {
 }
 
 #[test]
-fn config_rejects_unknown_key_model() {
+fn config_accepts_model_key() {
+    // `model` IS a canonical config key now (config-driven model selection for the
+    // `pi` backend). It must load and round-trip, not be rejected.
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("config.json"), r#"{"model":null}"#).unwrap();
-    let err =
-        store::load_config_in(dir.path()).expect_err("model is not a config key; MUST be rejected");
-    assert!(
-        err.to_string().to_lowercase().contains("model"),
-        "error must name 'model': {}",
-        err
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"model":"omni-local/role-normal"}"#,
+    )
+    .unwrap();
+    let cfg = store::load_config_in(dir.path()).expect("model is a config key; MUST be accepted");
+    assert_eq!(
+        cfg.model.as_deref(),
+        Some("omni-local/role-normal"),
+        "model must round-trip from config.json"
     );
 }
 

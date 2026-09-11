@@ -646,16 +646,17 @@ fn run_dynamic_round(
 
     let dump_adapter_name = config.resolve_dump_adapter();
     let smart_adapter_name = config.resolve_smart_adapter();
-    let dump_adapter = match verifier_loop::acp::adapter_for(&dump_adapter_name) {
+    let model = config.model.as_deref();
+    let dump_adapter = match verifier_loop::acp::adapter_for_with_model(&dump_adapter_name, model) {
         Ok(a) => a,
-        Err(_) => match resolve_adapter_from(&dump_adapter_name) {
+        Err(_) => match resolve_adapter_from(&dump_adapter_name, model) {
             Ok(a) => a,
             Err(msg) => return fail(msg),
         }
     };
-    let smart_adapter = match verifier_loop::acp::adapter_for(&smart_adapter_name) {
+    let smart_adapter = match verifier_loop::acp::adapter_for_with_model(&smart_adapter_name, model) {
         Ok(a) => a,
-        Err(_) => match resolve_adapter_from(&smart_adapter_name) {
+        Err(_) => match resolve_adapter_from(&smart_adapter_name, model) {
             Ok(a) => a,
             Err(msg) => return fail(msg),
         }
@@ -901,8 +902,11 @@ fn run_dynamic_round(
 
 /// Resolve an adapter from env override (stub/custom command). Extracted from
 /// resolve_adapter so dynamic_round can resolve dump + smart independently.
-fn resolve_adapter_from(name: &str) -> Result<verifier_loop::acp::Adapter, String> {
-    if let Ok(a) = verifier_loop::acp::adapter_for(name) {
+fn resolve_adapter_from(
+    name: &str,
+    model: Option<&str>,
+) -> Result<verifier_loop::acp::Adapter, String> {
+    if let Ok(a) = verifier_loop::acp::adapter_for_with_model(name, model) {
         return Ok(a);
     }
     let spawn_cmd = std::env::var("VERIFIER_LOOP_BACKEND_CMD")
@@ -1525,7 +1529,7 @@ fn read_completion_full_digest(root: &Path, goal_id: &str) -> Option<String> {
 fn resolve_adapter(
     config: &verifier_loop::store::Config,
 ) -> Result<verifier_loop::acp::Adapter, String> {
-    if let Ok(a) = verifier_loop::acp::adapter_for(&config.backend) {
+    if let Ok(a) = verifier_loop::acp::adapter_for_with_model(&config.backend, config.model.as_deref()) {
         return Ok(a);
     }
     let spawn_cmd = std::env::var(ENV_BACKEND_CMD)

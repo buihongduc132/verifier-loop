@@ -48,7 +48,7 @@ use super::StoreError;
 ///   * `esca_max_retries = 3`        — PL-E cycle cap (LD21)
 ///
 /// `deny_unknown_fields` closes the on-disk schema: any key outside the canonical fields
-/// (e.g. a legacy `cwd`, `model`, or stray prompt template) is a hard parse error rather
+/// (e.g. a legacy `cwd` or stray prompt template) is a hard parse error rather
 /// than silently dropped. `cwd` is sourced at runtime from `std::env::current_dir()` and
 /// is *never* read from `config.json`.
 ///
@@ -75,6 +75,13 @@ pub struct Config {
     /// user-set from defaulted.
     #[serde(default)]
     pub backend: String,
+    /// Optional model override applied to the bare `pi` backend's spawn/resume templates
+    /// (`pi --model <model> --mode json`). `None` = pi's configured default model.
+    /// Model selection is CONFIG-DRIVEN — never hardcoded into per-model built-in
+    /// adapters. Applies only to the `pi` backend; explicit-model adapters
+    /// (`pi-rag-quick`, …) carry their own model.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Cap on the frozen `git diff` snapshot handed to each verifier (chars).
     #[serde(rename = "gitDiffMaxChars", default = "default_git_diff_max_chars")]
     pub git_diff_max_chars: u64,
@@ -194,6 +201,7 @@ impl Default for Config {
             m: 2,
             max_turn: 3,
             backend: "pi".to_string(),
+            model: None,
             git_diff_max_chars: 10_000,
             verifier_timeout_sec: 1800,
             verifier_prompt_file: None,
@@ -363,6 +371,7 @@ mod tests {
             m: 9,
             max_turn: 11,
             backend: "hermes".into(),
+            model: Some("omni-local/role-normal".into()),
             git_diff_max_chars: 4_000,
             verifier_timeout_sec: 99,
             verifier_prompt_file: None,
@@ -384,6 +393,7 @@ mod tests {
         );
         assert!(j.contains("\"gitDiffMaxChars\":4000"), "{j}");
         assert!(j.contains("\"verifierTimeoutSec\":99"), "{j}");
+        assert!(j.contains("\"model\":\"omni-local/role-normal\""), "{j}");
         // dynamic-pipeline camelCase (D1)
         assert!(j.contains("\"dumpAdapter\":\"acpx\""), "{j}");
         assert!(j.contains("\"smartAdapter\":\"pi\""), "{j}");

@@ -148,6 +148,20 @@ impl Adapter {
 /// never silently fall back to pi, which would produce an unparseable stream and a null
 /// verdict indistinguishable from a real crash).
 pub fn adapter_for(backend: &str) -> Result<Adapter, AcpError> {
+    adapter_for_with_model(backend, None)
+}
+
+/// Resolve a built-in adapter by backend name, optionally injecting a model override
+/// into the bare `pi` adapter's spawn/resume templates.
+///
+/// Model selection is CONFIG-DRIVEN: `config.json` `model` is threaded here so the
+/// `pi` backend becomes `pi --model <model> --mode json`. No per-model built-in
+/// adapter is added for every new model — the model key is the single knob.
+///
+/// Built-ins: `pi`, `hermes`, `acpx`. Returns `Err` for any unknown name (fail-closed:
+/// never silently fall back to pi, which would produce an unparseable stream and a null
+/// verdict indistinguishable from a real crash).
+pub fn adapter_for_with_model(backend: &str, model: Option<&str>) -> Result<Adapter, AcpError> {
     match backend {
         // Built-in adapters (design D6 / fix-spawn-argv-overflow §8): the prompt is
         // delivered on the child's stdin pipe (transport = Stdin). argv contains NO
@@ -159,11 +173,14 @@ pub fn adapter_for(backend: &str) -> Result<Adapter, AcpError> {
         // (flow/findings/2026-07-05-pi-stdin-prompt.md). `hermes` and `acpx` are
         // kept on the same stdin template for spec parity (D6 table); a follow-up
         // probe must confirm each reads stdin before relying on them in production.
-        "pi" => Ok(Adapter {
-            spawn: "pi --mode json".to_string(),
-            resume: "pi --session {sid} --mode json".to_string(),
-            ..Default::default()
-        }),
+        "pi" => {
+            let model_flag = model.map(|m| format!(" --model {m}")).unwrap_or_default();
+            Ok(Adapter {
+                spawn: format!("pi{model_flag} --mode json"),
+                resume: format!("pi --session {{sid}}{model_flag} --mode json"),
+                ..Default::default()
+            })
+        }
         "pi-rag-quick" => Ok(Adapter {
             spawn: "pi --model bhd-litellm/rag-quick --mode json".to_string(),
             resume: "pi --session {sid} --model bhd-litellm/rag-quick --mode json".to_string(),
@@ -253,6 +270,24 @@ mod tests {
     #[test]
     fn unknown_backend_errors() {
         assert!(adapter_for("claude").is_err());
+    }
+
+    /// `model` config key injects `--model <model>` into the bare `pi` adapter
+    /// (model selection is config-driven, NOT hardcoded per-model adapters).
+    #[test]
+    fn pi_adapter_injects_config_model() {
+        let a = adapter_for_with_model("pi", Some("omni-local/role-normal")).unwrap();
+        assert_eq!(a.spawn, "pi --model omni-local/role-normal --mode json");
+        assert_eq!(
+            a.resume,
+            "pi --session {sid} --model omni-local/role-normal --mode json"
+        );
+        assert!(!a.spawn.contains("{prompt}") && !a.resume.contains("{prompt}"));
+        assert_eq!(a.transport, Transport::Stdin);
+        // No model override → bare `pi` adapter unchanged (backward compatible).
+        let base = adapter_for("pi").unwrap();
+        assert_eq!(base.spawn, "pi --mode json");
+        assert_eq!(base.resume, "pi --session {sid} --mode json");
     }
 
     #[test]
