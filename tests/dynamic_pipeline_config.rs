@@ -339,6 +339,8 @@ fn config_camel_case_round_trips_all_6_new_fields() {
         max_turn: 3,
         backend: "pi".into(),
         model: None,
+        dump_model: None,
+        smart_model: None,
         git_diff_max_chars: 10_000,
         verifier_timeout_sec: 1800,
         verifier_prompt_file: None,

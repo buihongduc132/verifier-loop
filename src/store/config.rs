@@ -82,6 +82,14 @@ pub struct Config {
     /// (`pi-rag-quick`, …) carry their own model.
     #[serde(default)]
     pub model: Option<String>,
+    /// Per-role model override for the Dump (D) verifiers. Precedence:
+    /// `dumpModel` → `model` → pi default. Only affects a `pi`-backend dump adapter.
+    #[serde(rename = "dumpModel", default)]
+    pub dump_model: Option<String>,
+    /// Per-role model override for the Smart (S) verifiers. Precedence:
+    /// `smartModel` → `model` → pi default. Only affects a `pi`-backend smart adapter.
+    #[serde(rename = "smartModel", default)]
+    pub smart_model: Option<String>,
     /// Cap on the frozen `git diff` snapshot handed to each verifier (chars).
     #[serde(rename = "gitDiffMaxChars", default = "default_git_diff_max_chars")]
     pub git_diff_max_chars: u64,
@@ -202,6 +210,8 @@ impl Default for Config {
             max_turn: 3,
             backend: "pi".to_string(),
             model: None,
+            dump_model: None,
+            smart_model: None,
             git_diff_max_chars: 10_000,
             verifier_timeout_sec: 1800,
             verifier_prompt_file: None,
@@ -247,6 +257,16 @@ impl Config {
         self.smart_adapter
             .clone()
             .unwrap_or_else(|| self.backend.clone())
+    }
+
+    /// Resolve the Dump-role model: `dump_model` → `model` → None (pi default).
+    pub fn resolve_dump_model(&self) -> Option<String> {
+        self.dump_model.clone().or_else(|| self.model.clone())
+    }
+
+    /// Resolve the Smart-role model: `smart_model` → `model` → None (pi default).
+    pub fn resolve_smart_model(&self) -> Option<String> {
+        self.smart_model.clone().or_else(|| self.model.clone())
     }
 
     /// Produce a frozen snapshot of the pipeline-relevant fields for `goal.json` (LD23).
@@ -372,6 +392,8 @@ mod tests {
             max_turn: 11,
             backend: "hermes".into(),
             model: Some("omni-local/role-normal".into()),
+            dump_model: Some("omni-local/role-low".into()),
+            smart_model: Some("omni-local/role-normal".into()),
             git_diff_max_chars: 4_000,
             verifier_timeout_sec: 99,
             verifier_prompt_file: None,
@@ -394,6 +416,14 @@ mod tests {
         assert!(j.contains("\"gitDiffMaxChars\":4000"), "{j}");
         assert!(j.contains("\"verifierTimeoutSec\":99"), "{j}");
         assert!(j.contains("\"model\":\"omni-local/role-normal\""), "{j}");
+        assert!(
+            j.contains("\"dumpModel\":\"omni-local/role-low\""),
+            "dumpModel must be camelCase: {j}"
+        );
+        assert!(
+            j.contains("\"smartModel\":\"omni-local/role-normal\""),
+            "smartModel must be camelCase: {j}"
+        );
         // dynamic-pipeline camelCase (D1)
         assert!(j.contains("\"dumpAdapter\":\"acpx\""), "{j}");
         assert!(j.contains("\"smartAdapter\":\"pi\""), "{j}");

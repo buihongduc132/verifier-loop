@@ -23,7 +23,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::time::Duration;
+use std::time::Instant;
 
 use verifier_loop::{acp, consensus, goal, receipt, spawn, store, verdict};
 
@@ -212,14 +212,18 @@ fn parallel_spawn_does_not_serialize() {
         "slow.sh",
         &format!(
             r#"#!/bin/sh
+ROOT="$VERIFIER_LOOP_HOME/goals/$VERIFIER_LOOP_GOAL_ID/rounds/$VERIFIER_LOOP_ROUND"
+mkdir -p "$ROOT/timing"
+date +%s%3N > "$ROOT/timing/$VERIFIER_LOOP_VERIFIER_ID.start"
 sleep 1
+date +%s%3N > "$ROOT/timing/$VERIFIER_LOOP_VERIFIER_ID.end"
 cat <<'EOF'
 {{"type":"session","id":"s"}}
 {{"type":"agent_end","messages":[],"willRetry":false}}
 EOF
 # Write a verdict so the new verdict-enforcement nudge loop does not fire;
 # this test is about parallel spawn timing, not about verdict enforcement.
-SLOT="$VERIFIER_LOOP_HOME/goals/$VERIFIER_LOOP_GOAL_ID/rounds/$VERIFIER_LOOP_ROUND/$VERIFIER_LOOP_VERIFIER_ID"
+SLOT="$ROOT/$VERIFIER_LOOP_VERIFIER_ID"
 mkdir -p "$SLOT"
 printf '%s\n' '{{"status":"APPROVE","registeredAt":"2026-07-11T00:00:00Z"}}' > "$SLOT/verdict.json"
 "#,
@@ -227,7 +231,7 @@ printf '%s\n' '{{"status":"APPROVE","registeredAt":"2026-07-11T00:00:00Z"}}' > "
     );
     let adapter = script_adapter(&script);
 
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     rt().block_on(spawn::spawn_round(spawn::SpawnInput {
         root,
         goal_id: &goal_id,
@@ -243,15 +247,32 @@ printf '%s\n' '{{"status":"APPROVE","registeredAt":"2026-07-11T00:00:00Z"}}' > "
     .expect("spawn succeeds");
     let elapsed = start.elapsed();
 
-    // Parallel upper bound: well below 2x the single sleep. Each verifier sleeps 1s, so
-    // a serialized run would take >= 2s; a parallel run takes ~1s + per-child spawn
-    // overhead (fork/exec/load, observed up to ~500ms on a busy host). The 1.7s
-    // threshold sits comfortably between the realistic parallel ceiling (~1.5s) and
-    // the serialized floor (2.0s), giving ~300ms margin on each side so the test does
-    // not flake under load while still detecting true serialization.
+    // Load-robust overlap check: each child records its own start/end epoch-ms.
+    // Concurrency = the two execution windows overlap (max start < min end).
+    // Wall-clock elapsed is NOT asserted — fork/exec queueing under a busy host
+    // (load 2-3x oversubscription from unrelated agents) inflates elapsed without
+    // implying serialization; `sleep` consumes no CPU so windows overlap regardless
+    // of scheduler pressure. A serialized run would leave window 2 starting only
+    // after window 1 ended (max start >= min end).
+    let timing_dir = goal::goal_dir(root, &goal_id)
+        .join(goal::ROUNDS_DIR)
+        .join("1")
+        .join("timing");
+    let read_ms = |name: String| {
+        std::fs::read_to_string(timing_dir.join(name))
+            .expect("timing marker file")
+            .trim()
+            .parse::<u128>()
+            .expect("epoch-ms integer")
+    };
+    let starts = [read_ms("v1.start".into()), read_ms("v2.start".into())];
+    let ends = [read_ms("v1.end".into()), read_ms("v2.end".into())];
+    let max_start = starts.iter().max().unwrap();
+    let min_end = ends.iter().min().unwrap();
     assert!(
-        elapsed < Duration::from_millis(1700),
-        "spawn was serialized (elapsed={elapsed:?})"
+        max_start < min_end,
+        "spawn was serialized (v1 [{},{}] v2 [{},{}], elapsed={elapsed:?})",
+        starts[0], ends[0], starts[1], ends[1]
     );
 }
 

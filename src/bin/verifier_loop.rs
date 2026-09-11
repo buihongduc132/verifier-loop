@@ -646,17 +646,25 @@ fn run_dynamic_round(
 
     let dump_adapter_name = config.resolve_dump_adapter();
     let smart_adapter_name = config.resolve_smart_adapter();
-    let model = config.model.as_deref();
-    let dump_adapter = match verifier_loop::acp::adapter_for_with_model(&dump_adapter_name, model) {
+    // Per-role model precedence: dumpModel/smartModel → model → pi default.
+    let dump_model = config.resolve_dump_model();
+    let smart_model = config.resolve_smart_model();
+    let dump_adapter = match verifier_loop::acp::adapter_for_with_model(
+        &dump_adapter_name,
+        dump_model.as_deref(),
+    ) {
         Ok(a) => a,
-        Err(_) => match resolve_adapter_from(&dump_adapter_name, model) {
+        Err(_) => match resolve_adapter_from(&dump_adapter_name, dump_model.as_deref()) {
             Ok(a) => a,
             Err(msg) => return fail(msg),
         }
     };
-    let smart_adapter = match verifier_loop::acp::adapter_for_with_model(&smart_adapter_name, model) {
+    let smart_adapter = match verifier_loop::acp::adapter_for_with_model(
+        &smart_adapter_name,
+        smart_model.as_deref(),
+    ) {
         Ok(a) => a,
-        Err(_) => match resolve_adapter_from(&smart_adapter_name, model) {
+        Err(_) => match resolve_adapter_from(&smart_adapter_name, smart_model.as_deref()) {
             Ok(a) => a,
             Err(msg) => return fail(msg),
         }
