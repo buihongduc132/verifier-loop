@@ -20,13 +20,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::acp;
 use crate::acp::Transport;
@@ -733,7 +737,167 @@ pub async fn spawn_resume(input: SpawnInput<'_>) -> Result<Vec<VerifierRun>, Spa
 /// Errors live at the end of a run; earlier chatter is discarded to bound RAM.
 /// If the stream exceeds `cap`, the returned buffer is prefixed with a truncation
 /// marker so the user knows output was elided.
+const DEFAULT_ZERO_OUTPUT_TIMEOUT_SEC: u64 = 120;
+
+#[derive(Debug, Clone, Copy)]
+struct WatchdogConfig {
+    /// Fail closed if the child emits 0 stdout AND 0 stderr bytes within this window.
+    zero_output_timeout: Option<Duration>,
+    /// Optional post-output idle cap: fail closed if no stdout/stderr bytes arrive for this
+    /// duration after initial output. Disabled by default so buffered wrappers like
+    /// `hermes-verifier` (which emits `session` + `agent_start`, then waits up to 25m for
+    /// `subprocess.run`) are not prematurely killed.
+    idle_timeout: Option<Duration>,
+}
+
+impl WatchdogConfig {
+    fn from_env() -> Self {
+        fn parse_duration_env(ms_key: &str, sec_key: &str, default_sec: Option<u64>) -> Option<Duration> {
+            if let Ok(raw) = std::env::var(ms_key) {
+                if let Ok(ms) = raw.trim().parse::<u64>() {
+                    return if ms == 0 { None } else { Some(Duration::from_millis(ms)) };
+                }
+            }
+            if let Ok(raw) = std::env::var(sec_key) {
+                if let Ok(sec) = raw.trim().parse::<u64>() {
+                    return if sec == 0 { None } else { Some(Duration::from_secs(sec)) };
+                }
+            }
+            default_sec.filter(|&s| s > 0).map(Duration::from_secs)
+        }
+
+        Self {
+            zero_output_timeout: parse_duration_env(
+                "VERIFIER_LOOP_ZERO_OUTPUT_TIMEOUT_MS",
+                "VERIFIER_LOOP_ZERO_OUTPUT_TIMEOUT_SEC",
+                Some(DEFAULT_ZERO_OUTPUT_TIMEOUT_SEC),
+            ),
+            idle_timeout: parse_duration_env(
+                "VERIFIER_LOOP_IDLE_TIMEOUT_MS",
+                "VERIFIER_LOOP_IDLE_TIMEOUT_SEC",
+                None,
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogReason {
+    TotalTimeout,
+    ZeroOutput(Duration),
+    Idle(Duration),
+}
+
+impl WatchdogReason {
+    fn diagnostic_note(self) -> Option<String> {
+        match self {
+            WatchdogReason::TotalTimeout => None,
+            WatchdogReason::ZeroOutput(d) => Some(format!(
+                "[verifier-loop watchdog: aborted after {:?} with 0 bytes of stdout/stderr output]\n",
+                d
+            )),
+            WatchdogReason::Idle(d) => Some(format!(
+                "[verifier-loop watchdog: aborted after {:?} of post-output silence]\n",
+                d
+            )),
+        }
+    }
+}
+
+/// Detect backend responses refusing tool execution / verdict registration (e.g. VL-1:
+/// `hermes -z` emitting `"CANNOT REGISTER — no command execution available"`), so the
+/// nudge loop fails fast instead of burning all remaining `maxTurn` retries.
+fn is_non_tool_refusal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("cannot register")
+        || lower.contains("no command execution available")
+        || lower.contains("without command execution")
+        || lower.contains("no tool execution")
+        || lower.contains("no bash tool")
+        || lower.contains("no shell tool")
+        || lower.contains("no shell access")
+        || lower.contains("cannot execute commands")
+        || lower.contains("cannot run bash")
+        || lower.contains("cannot run shell commands")
+}
+
+async fn read_all_with_activity<R: tokio::io::AsyncRead + Unpin>(
+    pipe: &mut R,
+    any_output: &AtomicBool,
+    activity_tx: &watch::Sender<Instant>,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 4096];
+    let mut buf = Vec::new();
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                any_output.store(true, Ordering::Relaxed);
+                let _ = activity_tx.send(Instant::now());
+            }
+        }
+    }
+    buf
+}
+
+async fn wait_watchdog(
+    cfg: WatchdogConfig,
+    total_timeout: Duration,
+    any_output: Arc<AtomicBool>,
+    mut activity_rx: watch::Receiver<Instant>,
+) -> WatchdogReason {
+    let started = Instant::now();
+    let total_deadline = started + total_timeout;
+    loop {
+        let mut next_deadline = total_deadline;
+        let mut next_reason = WatchdogReason::TotalTimeout;
+
+        if !any_output.load(Ordering::Relaxed) {
+            if let Some(z) = cfg.zero_output_timeout {
+                let d = started + z;
+                if d < next_deadline {
+                    next_deadline = d;
+                    next_reason = WatchdogReason::ZeroOutput(z);
+                }
+            }
+        } else if let Some(idle) = cfg.idle_timeout {
+            let last_activity = *activity_rx.borrow();
+            let d = last_activity + idle;
+            if d < next_deadline {
+                next_deadline = d;
+                next_reason = WatchdogReason::Idle(idle);
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(next_deadline) => {
+                if matches!(next_reason, WatchdogReason::ZeroOutput(_)) && any_output.load(Ordering::Relaxed) {
+                    continue;
+                }
+                return next_reason;
+            }
+            changed = activity_rx.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep_until(total_deadline).await;
+                    return WatchdogReason::TotalTimeout;
+                }
+            }
+        }
+    }
+}
+
 async fn bounded_stderr_tail<R: tokio::io::AsyncRead + Unpin>(pipe: &mut R, cap: usize) -> Vec<u8> {
+    bounded_stderr_tail_with_activity(pipe, cap, None).await
+}
+
+async fn bounded_stderr_tail_with_activity<R: tokio::io::AsyncRead + Unpin>(
+    pipe: &mut R,
+    cap: usize,
+    activity: Option<(&AtomicBool, &watch::Sender<Instant>)>,
+) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
     let mut chunk = [0u8; 1024];
     let mut total_seen: u64 = 0;
@@ -742,6 +906,10 @@ async fn bounded_stderr_tail<R: tokio::io::AsyncRead + Unpin>(pipe: &mut R, cap:
         match pipe.read(&mut chunk).await {
             Ok(0) => break, // EOF
             Ok(n) => {
+                if let Some((any_output, tx)) = activity {
+                    any_output.store(true, Ordering::Relaxed);
+                    let _ = tx.send(Instant::now());
+                }
                 total_seen += n as u64;
                 tail.extend_from_slice(&chunk[..n]);
                 // Trim to keep only the last `cap` bytes in memory.
@@ -770,7 +938,16 @@ async fn bounded_stderr_tail<R: tokio::io::AsyncRead + Unpin>(pipe: &mut R, cap:
 async fn gather(
     input: SpawnInput<'_>,
     enable_nudge: bool,
+    children: Vec<SpawnedChild>,
+) -> Result<Vec<VerifierRun>, SpawnError> {
+    gather_with_watchdog(input, enable_nudge, children, WatchdogConfig::from_env()).await
+}
+
+async fn gather_with_watchdog(
+    input: SpawnInput<'_>,
+    enable_nudge: bool,
     mut children: Vec<SpawnedChild>,
+    watchdog: WatchdogConfig,
 ) -> Result<Vec<VerifierRun>, SpawnError> {
     let timeout = Duration::from_secs(input.config.verifier_timeout_sec.max(1));
     let mut runs = Vec::with_capacity(children.len());
@@ -786,6 +963,9 @@ async fn gather(
         // Capture the leader pid before wait so inherited pipe descriptors held by
         // orphaned descendants can be closed after the backend exits.
         let leader_pid = child.id();
+        let any_output = Arc::new(AtomicBool::new(false));
+        let (activity_tx, activity_rx) = watch::channel(Instant::now());
+        let any_output_drain = Arc::clone(&any_output);
         let drain = tokio::spawn(async move {
             // Read stdout and stderr CONCURRENTLY (not sequentially). A sequential
             // read (stdout first, then stderr) can lose stderr data under timing
@@ -795,17 +975,19 @@ async fn gather(
             let stdout_fut = async {
                 match stdout_pipe {
                     Some(mut pipe) => {
-                        use tokio::io::AsyncReadExt;
-                        let mut buf = Vec::new();
-                        let _ = pipe.read_to_end(&mut buf).await;
-                        buf
+                        read_all_with_activity(&mut pipe, &any_output_drain, &activity_tx).await
                     }
                     None => Vec::new(),
                 }
             };
             let stderr_fut = async {
                 match stderr_pipe {
-                    Some(mut p) => bounded_stderr_tail(&mut p, STDERR_CAP_BYTES).await,
+                    Some(mut p) => bounded_stderr_tail_with_activity(
+                        &mut p,
+                        STDERR_CAP_BYTES,
+                        Some((&any_output_drain, &activity_tx)),
+                    )
+                    .await,
                     None => Vec::new(),
                 }
             };
@@ -815,8 +997,8 @@ async fn gather(
 
         let run = tokio::select! {
             biased;
-            _ = tokio::time::sleep(timeout) => {
-                // Timeout (D9): kill, reap, leave null verdict. No SID / final output.
+            reason = wait_watchdog(watchdog, timeout, Arc::clone(&any_output), activity_rx) => {
+                // Timeout / watchdog (D9 + VL-1): kill, reap, leave null verdict. No SID / final output.
                 let _ = child.start_kill();
                 if let Some(pid) = leader_pid {
                     kill_process_group(pid);
@@ -826,10 +1008,20 @@ async fn gather(
                 // for a timed-out run — the verdict is already null via timeout).
                 if let Some(h) = write_handle { let _ = h.await; }
                 // Drain whatever stderr was captured before the kill, for post-mortem.
-                let stderr = drain.await.ok().and_then(|(_s, e)| {
-                    let t = String::from_utf8_lossy(&e);
-                    if t.is_empty() { None } else { Some(t.into_owned()) }
-                });
+                let mut stderr = match tokio::time::timeout(Duration::from_secs(2), drain).await {
+                    Ok(Ok((_s, e))) => {
+                        let t = String::from_utf8_lossy(&e);
+                        if t.is_empty() { None } else { Some(t.into_owned()) }
+                    }
+                    _ => None,
+                };
+                if let Some(note) = reason.diagnostic_note() {
+                    let combined = match stderr {
+                        Some(existing) if !existing.is_empty() => format!("{existing}\n{note}"),
+                        _ => note,
+                    };
+                    stderr = Some(combined);
+                }
                 if let Some(text) = &stderr {
                     let _ = fs::write(vdir.join(STDERR_FILE), text);
                 }
@@ -897,6 +1089,9 @@ async fn gather(
                 let mut nudge_sid = sid;
 
                 if !fail_closed && enable_nudge && !slot_has_verdict(input.root, input.goal_id, &vid, input.round, input.phase_id) {
+                    let mut consecutive_refusals = u32::from(run_final.as_deref().is_some_and(is_non_tool_refusal));
+                    let mut prev_final_output = run_final.clone();
+                    let mut consecutive_identical_nudge = 0u32;
                     loop {
                         let (turns_used, active_sid) = slot_meta(&vdir);
                         if turns_used >= input.config.max_turn {
@@ -951,6 +1146,21 @@ async fn gather(
                         if nudge.timed_out {
                             break;
                         }
+                        let cur_refusal = nudge.final_output.as_deref().is_some_and(is_non_tool_refusal);
+                        if cur_refusal {
+                            consecutive_refusals += 1;
+                        } else {
+                            consecutive_refusals = 0;
+                        }
+                        let cur_identical = nudge
+                            .final_output
+                            .as_deref()
+                            .is_some_and(|cur| !cur.trim().is_empty() && prev_final_output.as_deref() == Some(cur));
+                        if cur_identical {
+                            consecutive_identical_nudge += 1;
+                        } else {
+                            consecutive_identical_nudge = 0;
+                        }
                         // A nudge child that exited carries the latest exit code; track it
                         // so the health layer sees the most recent backend health signal.
                         if let Some(code) = nudge.exit_code {
@@ -961,6 +1171,7 @@ async fn gather(
                             run_sid = nudge_sid.clone();
                         }
                         if let Some(out) = nudge.final_output {
+                            prev_final_output = Some(out.clone());
                             run_final = Some(out);
                         }
                         if let Some(stderr) = nudge.stderr {
@@ -970,6 +1181,20 @@ async fn gather(
                         nudge_agent_end_seen = nudge_agent_end_seen || nudge.agent_end_seen;
 
                         if slot_has_verdict(input.root, input.goal_id, &vid, input.round, input.phase_id) {
+                            break;
+                        }
+                        if consecutive_refusals >= 2 || consecutive_identical_nudge >= 2 {
+                            let note = if consecutive_refusals >= 2 {
+                                "[verifier-loop nudge: fail-fast on repeated tool/registration refusal]\n"
+                            } else {
+                                "[verifier-loop nudge: fail-fast on repeated identical no-verdict output]\n"
+                            };
+                            let combined = match run_stderr.take() {
+                                Some(existing) if !existing.is_empty() => format!("{existing}\n{note}"),
+                                _ => note.to_string(),
+                            };
+                            let _ = fs::write(vdir.join(STDERR_FILE), &combined);
+                            run_stderr = Some(combined);
                             break;
                         }
                     }
@@ -1467,6 +1692,259 @@ mod tests {
         assert_eq!(
             m.turns_used, 3,
             "turns_used must NOT advance at checkpoint time"
+        );
+    }
+
+    fn write_test_script(dir: &Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn test_rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn non_tool_refusal_detector_matches_cannot_register_and_tool_denials() {
+        assert!(is_non_tool_refusal("CANNOT REGISTER — no command execution available"));
+        assert!(is_non_tool_refusal("Sorry, I have no bash tool or shell access here."));
+        assert!(is_non_tool_refusal("I cannot execute commands in this response mode."));
+        assert!(!is_non_tool_refusal("All tests pass; registering APPROVE verdict now."));
+    }
+
+    #[test]
+    fn gather_watchdog_aborts_early_on_zero_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = store::Config::default();
+        cfg.n = 1;
+        cfg.m = 1;
+        cfg.max_turn = 3;
+        cfg.backend = "custom".into();
+        cfg.verifier_timeout_sec = 30;
+        fs::write(root.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        let goal_id = goal::new(root, "watchdog zero output", None).unwrap();
+
+        let script = write_test_script(
+            root,
+            "silent_hang.sh",
+            "#!/bin/sh\nsleep 15\n",
+        );
+        let vdir = round_dir(root, &goal_id, 1).join("v1");
+        fs::create_dir_all(&vdir).unwrap();
+        pre_create_verifier_dir(&vdir);
+
+        let adapter = acp::Adapter::custom(script.clone(), script.clone());
+        let start = std::time::Instant::now();
+        let runs = test_rt().block_on(async {
+            let mut cmd = Command::new(&script);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let child = cmd.spawn().unwrap();
+            let input = SpawnInput {
+                root,
+                goal_id: &goal_id,
+                round: 1,
+                config: &cfg,
+                prompt: "",
+                adapter: &adapter,
+                verifier_count: Some(1),
+                id_prefix: None,
+                id_offset: 0,
+                phase_id: None,
+            };
+            gather_with_watchdog(
+                input,
+                false,
+                vec![("v1".into(), child, vdir.clone(), None, None)],
+                WatchdogConfig {
+                    zero_output_timeout: Some(Duration::from_millis(150)),
+                    idle_timeout: None,
+                },
+            )
+            .await
+            .unwrap()
+        });
+        let elapsed = start.elapsed();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].timed_out, "0-output hang must time out early");
+        assert!(elapsed < Duration::from_secs(3), "expected early abort, took {elapsed:?}");
+        let stderr = fs::read_to_string(vdir.join(STDERR_FILE)).unwrap_or_default();
+        assert!(
+            stderr.contains("0 bytes of stdout/stderr output"),
+            "stderr.txt must record watchdog reason: {stderr}"
+        );
+    }
+
+    #[test]
+    fn gather_watchdog_idle_aborts_silent_after_session_and_allows_without_idle_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = store::Config::default();
+        cfg.n = 1;
+        cfg.m = 1;
+        cfg.max_turn = 3;
+        cfg.backend = "custom".into();
+        cfg.verifier_timeout_sec = 30;
+        fs::write(root.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        let goal_id = goal::new(root, "watchdog idle vs silent", None).unwrap();
+
+        // Emits session immediately, sleeps 350ms silently, then emits agent_end.
+        let script = write_test_script(
+            root,
+            "slow_session.sh",
+            r#"#!/bin/sh
+echo '{"type":"session","id":"s-slow"}'
+sleep 0.35
+echo '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"done"}]}],"willRetry":false}'
+"#,
+        );
+        let adapter = acp::Adapter::custom(script.clone(), script.clone());
+
+        // Case A: zero_output_timeout=100ms, idle_timeout=None -> succeeds (simulates hermes-verifier).
+        let vdir_a = round_dir(root, &goal_id, 1).join("v1");
+        fs::create_dir_all(&vdir_a).unwrap();
+        pre_create_verifier_dir(&vdir_a);
+        let rt = test_rt();
+        let runs_a = rt.block_on(async {
+            let mut cmd_a = Command::new(&script);
+            cmd_a.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            let child_a = cmd_a.spawn().unwrap();
+            let input_a = SpawnInput {
+                root,
+                goal_id: &goal_id,
+                round: 1,
+                config: &cfg,
+                prompt: "",
+                adapter: &adapter,
+                verifier_count: Some(1),
+                id_prefix: None,
+                id_offset: 0,
+                phase_id: None,
+            };
+            gather_with_watchdog(
+                input_a,
+                false,
+                vec![("v1".into(), child_a, vdir_a, None, None)],
+                WatchdogConfig {
+                    zero_output_timeout: Some(Duration::from_millis(100)),
+                    idle_timeout: None,
+                },
+            )
+            .await
+            .unwrap()
+        });
+        assert!(!runs_a[0].timed_out);
+        assert_eq!(runs_a[0].final_output.as_deref(), Some("done"));
+
+        // Case B: idle_timeout=120ms -> aborts early during 350ms post-session silence.
+        let vdir_b = round_dir(root, &goal_id, 1).join("v2");
+        fs::create_dir_all(&vdir_b).unwrap();
+        pre_create_verifier_dir(&vdir_b);
+        let runs_b = rt.block_on(async {
+            let mut cmd_b = Command::new(&script);
+            cmd_b.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            let child_b = cmd_b.spawn().unwrap();
+            let input_b = SpawnInput {
+                root,
+                goal_id: &goal_id,
+                round: 1,
+                config: &cfg,
+                prompt: "",
+                adapter: &adapter,
+                verifier_count: Some(1),
+                id_prefix: None,
+                id_offset: 0,
+                phase_id: None,
+            };
+            gather_with_watchdog(
+                input_b,
+                false,
+                vec![("v2".into(), child_b, vdir_b.clone(), None, None)],
+                WatchdogConfig {
+                    zero_output_timeout: Some(Duration::from_millis(100)),
+                    idle_timeout: Some(Duration::from_millis(120)),
+                },
+            )
+            .await
+            .unwrap()
+        });
+        assert!(runs_b[0].timed_out, "idle_timeout must abort post-output stall");
+        let stderr_b = fs::read_to_string(vdir_b.join(STDERR_FILE)).unwrap_or_default();
+        assert!(stderr_b.contains("post-output silence"), "{stderr_b}");
+    }
+
+    #[test]
+    fn nudge_loop_fails_fast_on_repeated_cannot_register_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cap_dir = root.join("cap");
+        fs::create_dir_all(&cap_dir).unwrap();
+        let mut cfg = store::Config::default();
+        cfg.n = 1;
+        cfg.m = 1;
+        cfg.max_turn = 5;
+        cfg.backend = "custom".into();
+        cfg.verifier_timeout_sec = 10;
+        fs::write(root.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        let goal_id = goal::new(root, "fail fast refusal", None).unwrap();
+
+        let count_file = cap_dir.join("count");
+        let script = write_test_script(
+            root,
+            "refuse.sh",
+            &format!(
+                r#"#!/bin/sh
+cat >/dev/null
+COUNT_FILE="{count_path}"
+C=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)
+C=$((C + 1))
+echo "$C" > "$COUNT_FILE"
+cat <<'EOF'
+{{"type":"session","id":"sid-refuse"}}
+{{"type":"agent_end","messages":[{{"role":"assistant","content":[{{"type":"text","text":"CANNOT REGISTER — no command execution available in this response mode"}}]}}],"willRetry":false}}
+EOF
+"#,
+                count_path = count_file.to_string_lossy()
+            ),
+        );
+        let adapter = acp::Adapter::custom(script.clone(), script);
+        let runs = test_rt()
+            .block_on(spawn_round(SpawnInput {
+                root,
+                goal_id: &goal_id,
+                round: 1,
+                config: &cfg,
+                prompt: "verify",
+                adapter: &adapter,
+                verifier_count: None,
+                id_prefix: None,
+                id_offset: 0,
+                phase_id: None,
+            }))
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        let count: u32 = fs::read_to_string(&count_file).unwrap().trim().parse().unwrap();
+        assert_eq!(
+            count, 2,
+            "expected initial + 1 refusal confirmation nudge (not maxTurn=5), got {count}"
+        );
+        let meta = read_meta(&round_dir(root, &goal_id, 1).join("v1")).unwrap().unwrap();
+        assert_eq!(meta.nudge_attempts, 1);
+        assert!(
+            runs[0].stderr.as_deref().unwrap_or("").contains("fail-fast on repeated tool/registration refusal"),
+            "{:?}",
+            runs[0].stderr
         );
     }
 }
