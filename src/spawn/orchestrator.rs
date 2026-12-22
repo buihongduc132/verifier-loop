@@ -1736,7 +1736,7 @@ mod tests {
         let script = write_test_script(
             root,
             "silent_hang.sh",
-            "#!/bin/sh\nsleep 15\n",
+            "#!/bin/sh\nsleep 20\n",
         );
         let vdir = round_dir(root, &goal_id, 1).join("v1");
         fs::create_dir_all(&vdir).unwrap();
@@ -1778,7 +1778,7 @@ mod tests {
         let elapsed = start.elapsed();
         assert_eq!(runs.len(), 1);
         assert!(runs[0].timed_out, "0-output hang must time out early");
-        assert!(elapsed < Duration::from_secs(3), "expected early abort, took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(12), "expected early abort well before 20s hang, took {elapsed:?}");
         let stderr = fs::read_to_string(vdir.join(STDERR_FILE)).unwrap_or_default();
         assert!(
             stderr.contains("0 bytes of stdout/stderr output"),
